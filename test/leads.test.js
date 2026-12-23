@@ -103,3 +103,55 @@ test('leadsToday count is shared across API instances and resets on a new IST da
     await new Promise((r) => server2.close(r));
   }
 });
+
+test('GET /api/leads avoids N+1 queries and returns accurate owner names and note counts', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+  addUser(t.db, { id: 2, role: 'member', team: 'sales' });
+
+  const insertLead = t.db.prepare(
+    'INSERT INTO leads (name, email, message, team, owner_id) VALUES (?, ?, ?, ?, ?)',
+  );
+  const insertNote = t.db.prepare(
+    'INSERT INTO notes (lead_id, author_id, body, content) VALUES (?, ?, ?, ?)',
+  );
+
+  // Create 20 leads: alternating assigned/unassigned, with 0, 1, or 2 notes.
+  for (let i = 0; i < 20; i++) {
+    const ownerId = i % 2 === 0 ? 2 : null;
+    const { lastInsertRowid } = insertLead.run(`Lead ${i}`, `l${i}@mail.example`, 'Hi', 'sales', ownerId);
+    for (let n = 0; n < i % 3; n++) {
+      insertNote.run(lastInsertRowid, 2, `Note ${n}`, `Note ${n}`);
+    }
+  }
+
+  // Count how many SQL statements run during GET /api/leads.
+  let queryCount = 0;
+  const origPrepare = t.db.prepare.bind(t.db);
+  t.db.prepare = (sql) => {
+    queryCount += 1;
+    return origPrepare(sql);
+  };
+
+  const res = await t.request('/api/leads', { userId: 1 });
+  t.db.prepare = origPrepare;
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.length, 20);
+  // 1 query for requireUser + 1 query for the leads list = 2 total (NOT 30+).
+  assert.equal(queryCount, 2);
+
+  const lead0 = res.body.find((l) => l.name === 'Lead 0');
+  assert.equal(lead0.owner_name, 'User 2');
+  assert.equal(lead0.notes_count, 0);
+
+  const lead2 = res.body.find((l) => l.name === 'Lead 2');
+  assert.equal(lead2.owner_name, 'User 2');
+  assert.equal(lead2.notes_count, 2);
+
+  const lead1 = res.body.find((l) => l.name === 'Lead 1');
+  assert.equal(lead1.owner_name, null);
+  assert.equal(lead1.notes_count, 1);
+
+  await t.close();
+});
