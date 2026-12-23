@@ -9,3 +9,11 @@
   `const start = new Date(\`${ymd}T00:00:00.000+05:30\`);`
   and updated the comment so it no longer assumes the server clock is IST.
 - **Verification:** Added a test in `test/leads.test.js` that runs `digestWindow()` under `TZ=UTC`. It failed before the fix (`start` was `2026-05-10T00:00:00.000Z`) and passes after the fix (`start` is `2026-05-09T18:30:00.000Z`).
+
+## 2. "Leads today" counter drops back to zero on the live site
+
+- **Symptom:** The dashboard's "Leads today" counter sometimes drops back to zero in production, even though it works reliably on a developer's laptop.
+- **How I found it:** I inspected `GET /api/stats` and `POST /api/leads` in `server/app.js` and saw that `leadsToday` and `counterDay` were stored as in-memory JavaScript variables inside `createApp()`. To reproduce the production issue locally, I wrote a test with two separate `createApp()` instances sharing the same database (simulating two AWS Lambda containers). After posting a lead to instance 1, instance 2 returned `leadsToday: 0`.
+- **Root cause:** AWS Lambda runs multiple copies of the API concurrently and shuts down idle copies. Each instance had its own separate `leadsToday` variable starting at `0`, so requests routed to a different or freshly started instance lost the count. In addition, `clock().toDateString()` depended on the server's local timezone (UTC in Lambda rather than IST), and the counter only reset on `POST /api/leads` instead of when reading `GET /api/stats` after midnight.
+- **Fix:** Removed the in-memory `leadsToday` and `counterDay` state from `server/app.js`. Extracted a reusable `istDayBounds()` helper in `server/lib/digest.js` (reused by `digestWindow()`), passed `clock().toISOString()` as `created_at` in `POST /api/leads`, and updated `GET /api/stats` to query SQLite directly for leads within the current IST day.
+- **Verification:** Added a test in `test/leads.test.js` that posts a lead to one `createApp()` instance, queries `/api/stats` on a second instance sharing the same DB, and advances the clock past midnight IST. It failed before the fix (instance 2 returned `0`) and passes after the fix (instance 2 returns `1`, then `0` on the next IST day).

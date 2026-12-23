@@ -1,7 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestServer, addUser } from './helpers.js';
+
 import { execFileSync } from 'node:child_process';
+import { openDb, migrate } from '../server/db.js';
+import { createApp } from '../server/app.js';
+import { createMailer } from '../server/lib/mailer.js';
 
 test('health check responds', async () => {
   const t = await startTestServer();
@@ -57,4 +61,45 @@ test('digest includes late-night IST leads even when server timezone is UTC', ()
   assert.equal(w.ymd, '2026-05-10');
   assert.equal(w.start, '2026-05-09T18:30:00.000Z'); // 2026-05-10 00:00:00.000 IST
   assert.equal(w.end, '2026-05-10T18:29:59.999Z');   // 2026-05-10 23:59:59.999 IST
+});
+
+test('leadsToday count is shared across API instances and resets on a new IST day', async () => {
+  const db = openDb(':memory:');
+  migrate(db);
+  let now = new Date('2026-05-10T10:00:00.000Z'); // 2026-05-10 15:30 IST
+  const clock = () => now;
+  const mailer = createMailer(db, { delayMs: 5 });
+
+  // Simulate two separate AWS Lambda instances sharing the same database.
+  const server1 = await new Promise((resolve) => {
+    const s = createApp({ db, mailer, clock }).listen(0, () => resolve(s));
+  });
+  const server2 = await new Promise((resolve) => {
+    const s = createApp({ db, mailer, clock }).listen(0, () => resolve(s));
+  });
+
+  try {
+    const url1 = `http://127.0.0.1:${server1.address().port}`;
+    const url2 = `http://127.0.0.1:${server2.address().port}`;
+
+    // Submit a lead to instance 1.
+    const post = await fetch(`${url1}/api/leads`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'A', email: 'a@mail.example', message: 'Hi' }),
+    });
+    assert.equal(post.status, 201);
+
+    // Ask instance 2 for today's count.
+    const stats = await (await fetch(`${url2}/api/stats`)).json();
+    assert.equal(stats.leadsToday, 1);
+
+    // Advance past midnight IST (2026-05-11 00:00:00 IST) without submitting a new lead.
+    now = new Date('2026-05-10T18:30:00.000Z');
+    const nextDayStats = await (await fetch(`${url2}/api/stats`)).json();
+    assert.equal(nextDayStats.leadsToday, 0);
+  } finally {
+    await new Promise((r) => server1.close(r));
+    await new Promise((r) => server2.close(r));
+  }
 });
