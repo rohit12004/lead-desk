@@ -41,3 +41,17 @@
 - **Root cause:** Inverted `NULL` check in `003_notes_content.sql` (`IS NOT NULL` instead of `IS NULL`), combined with `GET /api/leads/:id` reading `notes.content AS text`. Because migrations `001`–`003` have already been applied in production, `003_notes_content.sql` must not be edited.
 - **Fix:** Added a new migration `server/migrations/004_backfill_notes_content.sql` running `UPDATE notes SET content = body WHERE content IS NULL;`, leaving `003_notes_content.sql` untouched. Also updated `server/seed.js` to populate both `body` and `content` when seeding notes.
 - **Verification:** Added a migration test in `test/leads.test.js` that applies `001`–`003` into a temp directory, inserts a legacy note with only `body` populated, then runs `migrate(db)` to apply `004` and asserts `GET /api/leads/:id` returns the note text. It failed before the fix (`null`) and passes after (`'Old note'`). Also ran `npm run migrate` locally to backfill all 399 notes in `data/lead-desk.db`.
+
+## 6. Duplicate thank-you emails and duplicate leads
+
+- **Symptom:** Some visitors receive the thank-you email twice, and their enquiry appears twice in the leads list.
+- **How I found it:** I traced `EnquiryForm.jsx` and `POST /api/leads` in `server/app.js`. The form already generates a UUID `submission_id`, but it never disables the **Send** button while submitting, `leads.submission_id` has no `UNIQUE` constraint in `001_init.sql`, and `POST /api/leads` awaits `mailer.send()` *before* inserting into `leads`. Firing two concurrent `POST /api/leads` requests with the same `submission_id` created 2 leads and 2 outbox emails.
+- **Root cause:** Missing idempotency enforcement across all three layers:
+  1. No database uniqueness constraint on `leads.submission_id`.
+  2. Email was sent before the database insert, so even a pre-insert `SELECT` check would suffer from a check-then-act (TOCTOU) race condition when two taps or retries arrive simultaneously.
+  3. The frontend did not disable the submit button during an in-flight request.
+- **Fix:**
+  1. Added `server/migrations/005_unique_submission_id.sql` creating a partial unique index `idx_leads_submission_id` on `leads(submission_id) WHERE submission_id IS NOT NULL` (allowing multiple `NULL` values for callers that omit `submission_id`).
+  2. Updated `POST /api/leads` in `server/app.js` to validate/trim `submission_id`, insert into `leads` **first** using `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`, and only call `mailer.send()` when `result.changes === 1`. Duplicate submissions return `200` with the existing lead's `id` and send no email.
+  3. Added a `submitting` state in `web/src/EnquiryForm.jsx` to ignore repeat submits and disable the **Send** button while a request is in flight.
+- **Verification:** Added a concurrent double-submit test in `test/leads.test.js` using `Promise.all` with the same `submission_id`, asserting statuses `[200, 201]`, identical returned lead IDs, exactly 1 row in `leads`, and exactly 1 row in `outbox`, while requests without `submission_id` still create separate leads. Ran `npm run migrate` and `npm run build` as well.

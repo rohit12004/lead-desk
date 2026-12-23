@@ -35,16 +35,27 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
       return res.status(400).json({ error: 'Name, a valid email and a message are required' });
     }
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
+    const subId = typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null;
+
+    // Insert first so the partial UNIQUE index enforces idempotency atomically across instances.
+    const result = db
+      .prepare(
+        `INSERT INTO leads (name, email, phone, message, team, submission_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`,
+      )
+      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, subId, clock().toISOString());
+
+    if (result.changes === 0) {
+      const existing = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(subId);
+      return res.status(200).json({ id: existing.id, duplicate: true });
+    }
 
     await mailer.send({
       to: email,
       subject: 'Thanks for your enquiry',
       body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
     });
-
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null, clock().toISOString());
 
     res.status(201).json({ id: Number(result.lastInsertRowid) });
   });

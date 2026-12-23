@@ -234,3 +234,42 @@ test('migration backfills notes.content from notes.body for existing notes', asy
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('duplicate concurrent submissions with the same submission_id create one lead and send one email', async () => {
+  const t = await startTestServer();
+  try {
+    const payload = {
+      name: 'Double Tap',
+      email: 'double@mail.example',
+      message: 'Please call me',
+      submission_id: 'sub-12345',
+    };
+
+    // Simulate two rapid taps hitting the server at the same time.
+    const [r1, r2] = await Promise.all([
+      t.request('/api/leads', { method: 'POST', body: payload }),
+      t.request('/api/leads', { method: 'POST', body: payload }),
+    ]);
+
+    const statuses = [r1.status, r2.status].sort();
+    assert.deepEqual(statuses, [200, 201]);
+    assert.equal(r1.body.id, r2.body.id);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+    assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+    // Requests without submission_id (NULL) should still create separate leads.
+    const noId1 = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'A', email: 'a@mail.example', message: 'One' },
+    });
+    const noId2 = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'B', email: 'b@mail.example', message: 'Two' },
+    });
+    assert.equal(noId1.status, 201);
+    assert.equal(noId2.status, 201);
+    assert.notEqual(noId1.body.id, noId2.body.id);
+  } finally {
+    await t.close();
+  }
+});
