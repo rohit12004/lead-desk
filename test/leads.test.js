@@ -7,6 +7,10 @@ import { openDb, migrate } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { createMailer } from '../server/lib/mailer.js';
 
+import { mkdtempSync, copyFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 test('health check responds', async () => {
   const t = await startTestServer();
   const res = await t.request('/api/health');
@@ -192,5 +196,41 @@ test('managers can only view and annotate leads belonging to their own team', as
     assert.equal(adminList.body.length, 2);
   } finally {
     await t.close();
+  }
+});
+
+test('migration backfills notes.content from notes.body for existing notes', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'lead-desk-mig-'));
+  const db = openDb(':memory:');
+  let server;
+  try {
+    // Simulate production after migrations 001–003 have already run.
+    for (const file of ['001_init.sql', '002_notes.sql', '003_notes_content.sql']) {
+      copyFileSync(join('server', 'migrations', file), join(tmpDir, file));
+    }
+    migrate(db, tmpDir);
+
+    addUser(db, { id: 1, role: 'admin', team: 'sales' });
+    const { lastInsertRowid: leadId } = db
+      .prepare('INSERT INTO leads (name, email, message, team) VALUES (?, ?, ?, ?)')
+      .run('A', 'a@mail.example', 'Hi', 'sales');
+    // Insert a legacy note with only `body` populated (`content` is NULL).
+    db.prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)').run(leadId, 1, 'Old note');
+
+    // Run pending migrations (should apply 004 and backfill `content`).
+    migrate(db);
+
+    server = await new Promise((resolve) => {
+      const s = createApp({ db }).listen(0, () => resolve(s));
+    });
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/leads/${leadId}`, {
+      headers: { 'x-user-id': '1' },
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.notes[0].text, 'Old note');
+  } finally {
+    if (server) await new Promise((r) => server.close(r));
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });
