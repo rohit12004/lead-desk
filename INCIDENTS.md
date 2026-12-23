@@ -25,3 +25,11 @@
 - **Root cause:** This was an N+1 query problem. For 400 seeded leads (~267 assigned), one page load issued ~668 SQL queries (1 for the leads list + ~267 owner lookups + 400 note counts). Because the production hosted SQLite database adds ~10 ms of network latency per query, that meant ~6.7 seconds per request.
 - **Fix:** Replaced the per-lead loop in `GET /api/leads` with a single SQL query using `LEFT JOIN users` for `owner_name` and a `LEFT JOIN` against a grouped subquery (`SELECT lead_id, COUNT(*) AS count FROM notes GROUP BY lead_id`) with `COALESCE(..., 0)` for `notes_count`.
 - **Verification:** The query-count test in `test/leads.test.js` failed before the fix (32 queries for 20 leads) and passes after the fix (2 total queries: 1 for auth, 1 for the leads list), with accurate `owner_name` and `notes_count` values including unassigned leads and leads with 0 notes.
+
+## 4. Sales manager can see Accounts team leads
+
+- **Symptom:** A sales manager can see leads belonging to the Accounts team.
+- **How I found it:** I checked `leadScope()` in `server/lib/access.js` and saw that `manager` shared the same condition as `admin` (`1 = 1`), contradicting the documented rule right above it that managers should only see their own team's leads. While checking where `leadScope()` is used in `server/app.js`, I also found that `GET /api/leads/:id` and `POST /api/leads/:id/notes` did not apply `leadScope()` at all, allowing direct access by lead ID across teams.
+- **Root cause:** Missing role scoping for `manager` in `leadScope()` (`admin` and `manager` both returned `1 = 1`), plus missing authorization checks on the single-lead detail and add-note endpoints (IDOR).
+- **Fix:** Split `manager` into its own branch in `server/lib/access.js` returning `{ where: 'leads.team = ?', params: [user.team] }`. Applied `leadScope(req.user)` to the `WHERE` clause of both `GET /api/leads/:id` and `POST /api/leads/:id/notes` in `server/app.js`, returning `404` when a lead is outside the user's scope so IDs from other teams are not leaked.
+- **Verification:** Added a test in `test/leads.test.js` verifying that a sales manager only sees sales leads in `GET /api/leads`, gets `404` when reading or annotating an accounts lead by ID, and that admins still see all leads. It failed before the fix and passes after.

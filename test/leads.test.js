@@ -155,3 +155,42 @@ test('GET /api/leads avoids N+1 queries and returns accurate owner names and not
 
   await t.close();
 });
+
+test('managers can only view and annotate leads belonging to their own team', async () => {
+  const t = await startTestServer();
+  try {
+    addUser(t.db, { id: 1, role: 'admin', team: 'sales' });
+    addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+
+    const salesRes = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Sales Lead', email: 's@mail.example', message: 'Hi', team: 'sales' },
+    });
+    const accountsRes = await t.request('/api/leads', {
+      method: 'POST',
+      body: { name: 'Accounts Lead', email: 'a@mail.example', message: 'Billing', team: 'accounts' },
+    });
+
+    // Sales manager list only includes sales leads.
+    const list = await t.request('/api/leads', { userId: 2 });
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.body.map((l) => l.id), [salesRes.body.id]);
+
+    // Sales manager cannot read or add notes to an accounts lead directly.
+    const detail = await t.request(`/api/leads/${accountsRes.body.id}`, { userId: 2 });
+    assert.equal(detail.status, 404);
+
+    const addNote = await t.request(`/api/leads/${accountsRes.body.id}/notes`, {
+      method: 'POST',
+      userId: 2,
+      body: { text: 'Should not work' },
+    });
+    assert.equal(addNote.status, 404);
+
+    // Admin can still see both teams' leads.
+    const adminList = await t.request('/api/leads', { userId: 1 });
+    assert.equal(adminList.body.length, 2);
+  } finally {
+    await t.close();
+  }
+});
